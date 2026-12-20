@@ -1,0 +1,360 @@
+{
+  "name": "Laravel events -> WhatsApp",
+  "nodes": [
+    {
+      "id": "a96a65c7-5255-4c93-b482-391c358610b3",
+      "name": "Laravel Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "ab222ee1-6494-46ec-a5d7-bee5e94fc81e",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "laravel-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "dc223dbe-ba68-4fe8-aa5f-b2523d40aaff",
+      "name": "Verify Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Verifies the Laravel webhook signature.\n//   X-Signature-256 = \"sha256=\" + hex(HMAC_SHA256(secret, `${X-Webhook-Timestamp}.${rawBody}`))\n// Self-hosted n8n: allow the crypto module with NODE_FUNCTION_ALLOW_BUILTIN=crypto\nconst crypto = require('crypto');\n\n// Same value as WEBHOOK_SECRET in Laravel's .env. Prefer an env var if your\n// instance allows $env in nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE=false).\nlet SECRET = 'REPLACE_WITH_WEBHOOK_SECRET';\ntry { if ($env.LARAVEL_WEBHOOK_SECRET) SECRET = $env.LARAVEL_WEBHOOK_SECRET; } catch (e) { /* env access blocked */ }\n\nconst TOLERANCE_SECONDS = 300; // reject replays older than 5 minutes\n\nconst item = $input.first();\nconst headers = item.json.headers ?? {};\nconst signature = String(headers['x-signature-256'] ?? '');\nconst timestamp = Number(headers['x-webhook-timestamp'] ?? 0);\n\n// Use the raw bytes (Webhook node option \"Raw Body\" = on). Re-serialising the\n// parsed JSON is only a fallback and can differ from what Laravel signed.\nlet raw = null;\nif (item.binary && item.binary.data) {\n  raw = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n}\nconst body = raw !== null ? JSON.parse(raw) : (item.json.body ?? {});\nif (raw === null) raw = JSON.stringify(body);\n\nconst expected = 'sha256=' + crypto.createHmac('sha256', SECRET).update(`${timestamp}.${raw}`).digest('hex');\nconst fresh = Math.abs(Date.now() / 1000 - timestamp) <= TOLERANCE_SECONDS;\nconst valid = fresh\n  && signature.length === expected.length\n  && crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));\n\nreturn [{\n  json: {\n    ...body,\n    signature_valid: valid,\n    signature_error: valid ? null : (fresh ? 'bad_signature' : 'stale_or_missing_timestamp'),\n    idempotency_key: headers['x-idempotency-key'] ?? null,\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "10ffc351-df18-45b3-bf01-615c5228e86e",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7845f4a6-9c8f-42fd-b641-6e8d0973c8c7",
+              "leftValue": "={{ $json.signature_valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c23955ab-955b-44b7-aab3-2390f183e515",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true, event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "51aa503f-e2bb-4497-b81f-3b57c2e65f66",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        420
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.signature_error }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "7d016801-d19d-4f82-acea-33e70a4e8a2e",
+      "name": "Route by event_name",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "d8267d0d-a5fc-430a-8745-ed34cc18d51a",
+                    "leftValue": "={{ $json.event_name }}",
+                    "rightValue": "user.registered",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "user.registered"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "other"
+        }
+      }
+    },
+    {
+      "id": "c3def276-56d2-4811-8b59-0501a656238b",
+      "name": "Build WhatsApp Message",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "2177e26b-ce44-4522-9a04-c06559b4461a",
+              "name": "to",
+              "value": "923001234567",
+              "type": "string"
+            },
+            {
+              "id": "2b6a203b-0e74-410a-93f3-54973fa0eec8",
+              "name": "phone_number_id",
+              "value": "YOUR_WHATSAPP_PHONE_NUMBER_ID",
+              "type": "string"
+            },
+            {
+              "id": "34ef63b7-afcd-4e80-b4ab-57d6a3297996",
+              "name": "graph_version",
+              "value": "v23.0",
+              "type": "string"
+            },
+            {
+              "id": "83bfc912-f3a2-41a2-b17a-561ea0367fb3",
+              "name": "text",
+              "value": "=New user registered: {{ $json.data.user.name }} ({{ $json.data.user.email }})",
+              "type": "string"
+            },
+            {
+              "id": "adbecc6a-1951-45ae-a2fb-50948d2bcdee",
+              "name": "event_id",
+              "value": "={{ $json.event_id }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1dc3745-7613-4b0a-b76f-a7e3819ada7c",
+      "name": "Send WhatsApp (Cloud API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/{{ $json.graph_version }}/{{ $json.phone_number_id }}/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $json.to, type: 'text', text: { preview_url: false, body: $json.text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "2d5e528a-abaf-40bd-bf70-19c0d86f6234",
+      "name": "Send WhatsApp (Twilio)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        200
+      ],
+      "disabled": true,
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.twilio.com/2010-04-01/Accounts/YOUR_TWILIO_ACCOUNT_SID/Messages.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "From",
+              "value": "whatsapp:+14155238886"
+            },
+            {
+              "name": "To",
+              "value": "=whatsapp:+{{ $json.to }}"
+            },
+            {
+              "name": "Body",
+              "value": "={{ $json.text }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "5ecc3de8-6821-49c0-a00b-a82a58f753ce",
+      "name": "Ignore Other Events",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1100,
+        320
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Laravel Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature": {
+      "main": [
+        [
+          {
+            "node": "Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202 Accepted": {
+      "main": [
+        [
+          {
+            "node": "Route by event_name",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by event_name": {
+      "main": [
+        [
+          {
+            "node": "Build WhatsApp Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ignore Other Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build WhatsApp Message": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp (Cloud API)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send WhatsApp (Twilio)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}
